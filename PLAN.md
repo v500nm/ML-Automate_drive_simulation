@@ -22,6 +22,7 @@ Executor: local ~30B coding model (40K context). One task card per session.
 5. Never claim PASS without output from this session.
 6. No new dependencies. No file over 250 lines. No unrelated refactoring.
 7. Do not start long training runs. Write the script, run its `--smoke` mode (under 2 minutes), and give the human the full command.
+8. **Phase isolation:** Keep every phase (`1..6`) independently runnable via `phases/` and `car-demo --phase <N>`. Never break an earlier phase when implementing a later phase.
 
 Reply format:
 

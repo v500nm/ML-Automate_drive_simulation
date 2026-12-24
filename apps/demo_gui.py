@@ -348,10 +348,14 @@ def run_demo(*, headless: bool = False, steps: int = 0) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Phase 1 2-lane autorun GUI demo.")
+    parser = argparse.ArgumentParser(description="Unified Phase 1-6 GUI launcher.")
+    parser.add_argument("--phase", type=int, default=1, choices=range(1, 7), help="Phase to run (1-6)")
     parser.add_argument("--headless", action="store_true", help="Run with dummy SDL video driver")
     parser.add_argument("--steps", type=int, default=0, help="Number of steps before exiting (0 = interactive)")
     args = parser.parse_args(argv)
+    if args.phase != 1:
+        from phases import run_phase
+        return run_phase(args.phase, headless=args.headless, steps=args.steps)
     run_demo(headless=args.headless, steps=args.steps)
     return 0
 
