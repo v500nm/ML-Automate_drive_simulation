@@ -1,0 +1,5 @@
+1. Reboot (sudo reboot) with AC power plugged in so CUDA re-initializes on the RTX 2050 (nvidia-smi should show 4096 MiB).
+  2. Start planner (addy planner or /home/armaan/start-coder-30b.sh planner) and resume your OpenCode session (
+    opencode -s ses_d59c0fbe0ffekPYa96baASPSF5) with continue.
+
+  agy --conversation=87bac606-2044-4761-bc39-4ceba07bc94f

@@ -1,0 +1,4 @@
+epoch,train_loss,val_mae_ey,val_mae_epsi
+1,0.42,0.51,4.8
+2,0.21,0.28,2.6
+3,0.09,0.12,1.1

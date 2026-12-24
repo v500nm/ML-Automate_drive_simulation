@@ -1,0 +1,6 @@
+numpy
+scipy
+torch
+gymnasium
+stable-baselines3
+pytest

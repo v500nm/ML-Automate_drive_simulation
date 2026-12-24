@@ -1,0 +1,106 @@
+<!doctype html><html><head><meta charset='utf-8'><title>Neural Learning &amp; Network Visualizer</title><style>body{font-family:system-ui,sans-serif;margin:20px;background:#020617;color:#f8fafc}.nn-panel{background:#0f172a;border:1px solid #1e293b;border-radius:10px;padding:16px;margin-bottom:20px}.nn-head{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:10px}.controls{display:flex;align-items:center;gap:12px} button{background:#2563eb;color:#fff;border:0;border-radius:6px;padding:6px 14px;cursor:pointer}canvas{width:100%;height:auto;border-radius:8px;border:1px solid #1e293b;display:block}.legend{display:flex;gap:18px;font-size:12px;color:#cbd5e1;margin-top:8px}.legend i{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(380px,1fr));gap:14px}.card{background:#0f172a;border:1px solid #1e293b;border-radius:8px;padding:12px}.meta{font-size:12px;color:#94a3b8;margin-bottom:6px} h1,h2,h3{margin:0 0 8px 0}.status-bar{display:flex;flex-wrap:wrap;gap:14px;align-items:center;background:#0f172a;border:1px solid #1e293b;border-radius:8px;padding:10px 14px;margin-bottom:16px;font-size:13px}.badge{color:#fff;font-weight:700;padding:3px 9px;border-radius:5px;font-size:11px}.launch-btn{margin-left:auto;background:#16a34a;color:#fff;border:0;border-radius:6px;padding:7px 14px;font-weight:700;cursor:pointer}</style></head><body><h1>Neural Network &amp; Learning Visualizer</h1><div class='status-bar'><span class='badge' style='background:#d97706'>SMOKE SAMPLE DATA</span><span><b>T0–T3:</b> Car/Track/2-Lane GUI Ready (<code>car-demo</code>)</span><span><b>T4 Sensors/CNN:</b> Built (training pending)</span><span><b>T9 PPO:</b> Pending</span><button id='btn-car-demo' class='launch-btn' onclick='launchCarDemo()'>Launch Car Demo</button></div><script>function launchCarDemo(){if(location.protocol==='http:'||location.protocol==='https:'){fetch('/api/launch-demo',{method:'POST'}).catch(()=>{window.location.href='car-demo://run';});}else{window.location.href='car-demo://run';}}</script>
+<div class='nn-panel'>
+  <div class='nn-head'>
+    <div>
+      <h2>Live Neural Network Activity (Nodes, Weights &amp; Signal Flow)</h2>
+      <div class='meta' id='nn-status'>Loading network...</div>
+    </div>
+    <div class='controls'>
+      <button id='btn-play'>Pause</button>
+      <label>Training Step: <input id='step-slider' type='range' min='0' max='2' value='0'></label>
+    </div>
+  </div>
+  <canvas id='nn-canvas' width='1120' height='460'></canvas>
+  <div class='legend'>
+    <span><i style='background:#38bdf8'></i> Positive weight (+w)</span>
+    <span><i style='background:#f43f5e'></i> Negative weight (-w)</span>
+    <span><i style='background:#fde047'></i> Live forward/backprop pulse</span>
+  </div>
+</div>
+<script>
+const LAYERS = [{"name": "Input (13 Rays + v, steer, yaw)", "nodes": 16}, {"name": "Hidden 1 (ReLU)", "nodes": 20}, {"name": "Hidden 2 (ReLU)", "nodes": 20}, {"name": "Hidden 3 (Features)", "nodes": 12}, {"name": "Output [steer, pedal]", "nodes": 2}];
+const SNAPS = [{"label": "Step 10000", "step": 10000, "loss": 0.041, "reward": -4.2}, {"label": "Step 50000", "step": 50000, "loss": 0.025, "reward": 18.5}, {"label": "Step 100000", "step": 100000, "loss": 0.014, "reward": 62.1}];
+const canvas = document.getElementById('nn-canvas');
+const ctx = canvas.getContext('2d');
+const slider = document.getElementById('step-slider');
+const statusEl = document.getElementById('nn-status');
+const playBtn = document.getElementById('btn-play');
+let playing = true, tick = 0, snapIdx = 0;
+
+function seeded(i, j, s) {
+  const x = Math.sin(i * 12.9898 + j * 78.233 + s * 3.17) * 43758.5453;
+  return (x - Math.floor(x)) * 2 - 1;
+}
+
+const positions = LAYERS.map((layer, li) => {
+  const x = 95 + li * ((canvas.width - 190) / (LAYERS.length - 1));
+  const gap = Math.min(24, (canvas.height - 90) / Math.max(layer.nodes, 1));
+  const startY = canvas.height / 2 - ((layer.nodes - 1) * gap) / 2;
+  return Array.from({length: layer.nodes}, (_, ni) => ({x, y: startY + ni * gap}));
+});
+
+playBtn.onclick = () => { playing = !playing; playBtn.textContent = playing ? 'Pause' : 'Play'; };
+slider.oninput = (e) => { snapIdx = Number(e.target.value); };
+
+function draw() {
+  ctx.fillStyle = '#020617';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  if (playing && tick % 90 === 0 && SNAPS.length > 1) {
+    snapIdx = (snapIdx + 1) % SNAPS.length;
+    slider.value = String(snapIdx);
+  }
+  const snap = SNAPS[snapIdx] || SNAPS[0];
+  const maturity = SNAPS.length > 1 ? snapIdx / (SNAPS.length - 1) : 0.6;
+  statusEl.textContent = `${snap.label} · loss=${Number(snap.loss).toFixed(4)} · reward=${Number(snap.reward).toFixed(2)} · sparsity=${(maturity*100).toFixed(0)}%`;
+
+  // Draw weighted edges + traveling signal pulses
+  for (let l = 0; l < positions.length - 1; l++) {
+    const src = positions[l], dst = positions[l + 1];
+    for (let i = 0; i < src.length; i++) {
+      for (let j = 0; j < dst.length; j++) {
+        const w = seeded(i + l * 31, j + l * 17, snapIdx * 0.25 + 1);
+        const mag = Math.abs(w);
+        if (mag < 0.18 + maturity * 0.22) continue;
+        ctx.strokeStyle = w >= 0 ? `rgba(56,189,248,${0.12 + mag * 0.45})` : `rgba(244,63,94,${0.10 + mag * 0.40})`;
+        ctx.lineWidth = 0.6 + mag * 1.8;
+        ctx.beginPath();
+        ctx.moveTo(src[i].x, src[i].y);
+        ctx.lineTo(dst[j].x, dst[j].y);
+        ctx.stroke();
+
+        if (((i + j + l) % 3) === 0) {
+          const p = ((tick * 0.022 + (i * 0.13 + j * 0.07 + l * 0.25)) % 1);
+          const px = src[i].x + (dst[j].x - src[i].x) * p;
+          const py = src[i].y + (dst[j].y - src[i].y) * p;
+          ctx.fillStyle = 'rgba(253,224,71,0.85)';
+          ctx.beginPath();
+          ctx.arc(px, py, 2.0, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
+  }
+
+  // Draw neurons + layer labels
+  positions.forEach((nodes, l) => {
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '12px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(LAYERS[l].name, nodes[0].x, 26);
+    nodes.forEach((pt, i) => {
+      const act = 0.5 + 0.5 * Math.sin(tick * 0.07 + i * 0.8 + l * 1.3 + snapIdx);
+      ctx.fillStyle = `rgba(56,189,248,${0.35 + act * 0.65})`;
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, 5.5 + act * 2.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#e2e8f0';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    });
+  });
+  tick++;
+  requestAnimationFrame(draw);
+}
+draw();
+</script>
+<h2>detector_metrics.csv</h2><div class='grid'><div class='card'><h3>detector_metrics.csv :: train_loss</h3><div class='meta'>min=0.09 · max=0.42 · latest=0.09</div><svg viewBox='0 0 440 150' width='100%' height='150'><rect x='28' y='28' width='384' height='94' fill='#0f172a' stroke='#334155'/><polyline fill='none' stroke='#4ade80' stroke-width='2.2' points='28.0,28.0 220.0,87.8 412.0,122.0'/></svg></div><div class='card'><h3>detector_metrics.csv :: val_mae_ey</h3><div class='meta'>min=0.12 · max=0.51 · latest=0.12</div><svg viewBox='0 0 440 150' width='100%' height='150'><rect x='28' y='28' width='384' height='94' fill='#0f172a' stroke='#334155'/><polyline fill='none' stroke='#f43f5e' stroke-width='2.2' points='28.0,28.0 220.0,83.4 412.0,122.0'/></svg></div><div class='card'><h3>detector_metrics.csv :: val_mae_epsi</h3><div class='meta'>min=1.1 · max=4.8 · latest=1.1</div><svg viewBox='0 0 440 150' width='100%' height='150'><rect x='28' y='28' width='384' height='94' fill='#0f172a' stroke='#334155'/><polyline fill='none' stroke='#c084fc' stroke-width='2.2' points='28.0,28.0 220.0,83.9 412.0,122.0'/></svg></div></div><h2>ppo_progress.csv</h2><div class='grid'><div class='card'><h3>ppo_progress.csv :: ep_rew_mean</h3><div class='meta'>min=-4.2 · max=62.1 · latest=62.1</div><svg viewBox='0 0 440 150' width='100%' height='150'><rect x='28' y='28' width='384' height='94' fill='#0f172a' stroke='#334155'/><polyline fill='none' stroke='#4ade80' stroke-width='2.2' points='28.0,122.0 198.7,89.8 412.0,28.0'/></svg></div><div class='card'><h3>ppo_progress.csv :: ep_len_mean</h3><div class='meta'>min=120 · max=1480 · latest=1480</div><svg viewBox='0 0 440 150' width='100%' height='150'><rect x='28' y='28' width='384' height='94' fill='#0f172a' stroke='#334155'/><polyline fill='none' stroke='#f43f5e' stroke-width='2.2' points='28.0,122.0 198.7,93.0 412.0,28.0'/></svg></div><div class='card'><h3>ppo_progress.csv :: policy_loss</h3><div class='meta'>min=0.014 · max=0.041 · latest=0.014</div><svg viewBox='0 0 440 150' width='100%' height='150'><rect x='28' y='28' width='384' height='94' fill='#0f172a' stroke='#334155'/><polyline fill='none' stroke='#c084fc' stroke-width='2.2' points='28.0,28.0 198.7,83.7 412.0,122.0'/></svg></div></div></body></html>
