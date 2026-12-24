@@ -1,16 +1,16 @@
 # Active Session Context (`session_context/latest.md`)
 
-- **Updated:** 2026-12-24T11:56:03Z
-- **Session:** #007
-- **Active Tier:** `planner` (`qwen3.6-35b-a3b`)
-- **Context Usage:** 50% (41418/81920 tokens)
-- **Trigger:** 50% context milestone
+- **Updated:** 2026-12-24T16:39:37Z
+- **Session:** #006
+- **Active Tier:** `executor` (`qwen3-coder-30b`)
+- **Context Usage:** 0% (0/0 tokens)
+- **Trigger:** session ended
 - **Auto-Serve Rollover:** no
 - **PLAN.md:** done=0, todo=0, blocked=0, next=none
 
 ## Working Tree
 ```text
-(not a git repo)
+(clean)
 ```
 
 ## Planner Context (`session_context/planner.md`)
@@ -33,6 +33,6 @@
 - **Next Action:** Implement Stanley auto-centre controller using `RoadDetector` outputs in `ai/controller.py` and wire `A` toggle into `apps/demo_p1.py`.
 
 ## Resume Instructions
-1. Read `session_context/latest.md` and `session_context/planner.md`.
+1. Read `session_context/latest.md` and `session_context/executor.md`.
 2. Continue from the active task/step without repeating completed work.
-3. Update `session_context/planner.md` and `session_context/latest.md` at every 25% context milestone.
+3. Update `session_context/executor.md` and `session_context/latest.md` at every 25% context milestone.

@@ -18,46 +18,115 @@ from pathlib import Path
 SPARK_CHARS = " .:-=+*#%@"
 
 DEFAULT_LAYERS = [
-    {"name": "Input (Ego Patch 64x64)", "nodes": 16},
-    {"name": "Conv1 (ReLU)", "nodes": 16},
-    {"name": "Conv2 (ReLU)", "nodes": 16},
-    {"name": "Conv3 + FC", "nodes": 12},
-    {"name": "Output [e_y, e_psi]", "nodes": 2},
+    {"name": "Input (Ego Patch)", "nodes": 8},
+    {"name": "Conv1 (8 ch)", "nodes": 8},
+    {"name": "Conv2 (16 ch)", "nodes": 16},
+    {"name": "FC1 (16)", "nodes": 16},
+    {"name": "FC2 (8)", "nodes": 8},
+    {"name": "Out [e_y, e_psi]", "nodes": 2},
 ]
 
 
-def load_real_weight_matrices(root: Path, layers: list[dict]) -> list[list[list[float]]] | None:
-    """Load real weight matrices from models/detector.pt if present; return None otherwise."""
+def load_real_inference_probe(root: Path) -> dict | None:
+    """Run real forward passes on models/detector.pt across road scenarios; return weights + activations."""
     pt_path = root / "models" / "detector.pt"
     if not pt_path.is_file():
         return None
     try:
+        import sys
         import torch
-        sd = torch.load(pt_path, map_location="cpu", weights_only=True)
+        import torch.nn.functional as F
+        if str(root) not in sys.path:
+            sys.path.insert(0, str(root))
+        from ai.detector import RoadDetector
+        from sim.config import CarState
+        from sim.sensors import ego_patch
+        from sim.track import Track
     except Exception:
         return None
 
-    tensors = [v.detach().float() for k, v in sd.items() if "weight" in k and v.ndim >= 2]
-    if not tensors:
+    try:
+        model = RoadDetector()
+        model.load_state_dict(torch.load(pt_path, map_location="cpu", weights_only=True))
+        model.eval()
+    except Exception:
         return None
 
+    total_params = sum(p.numel() for p in model.parameters())
+    track = Track()
+    scenarios_spec = [
+        ("Center Left Lane (e_y=+2.5m, 0°)", 2.5, 0.0),
+        ("Road Center (e_y=0.0m, 0°)", 0.0, 0.0),
+        ("Right Lane (e_y=-2.5m, 0°)", -2.5, 0.0),
+        ("Slight Drift Right (-1.0m, -6°)", -1.0, -0.105),
+        ("Hard Drift Right (-3.5m, -14°)", -3.5, -0.244),
+        ("Hard Drift Left (+3.8m, +14°)", 3.8, 0.244),
+    ]
+
+    # Sample weight matrices between our 6 display layers
+    raw_weights = [
+        model.conv1.weight.detach().float().reshape(8, -1),
+        model.conv2.weight.detach().float().mean(dim=(2, 3)),
+        model.fc1.weight.detach().float().reshape(16, -1),
+        model.fc2.weight.detach().float(),
+        model.fc3.weight.detach().float(),
+    ]
     mats: list[list[list[float]]] = []
-    for l_idx in range(len(layers) - 1):
-        n_src = layers[l_idx]["nodes"]
-        n_dst = layers[l_idx + 1]["nodes"]
-        t = tensors[min(l_idx, len(tensors) - 1)]
-        flat = t.reshape(t.shape[0], -1)
-        scale = float(flat.abs().max().clamp(min=1e-6))
-        mat: list[list[float]] = []
+    for l_idx, w_mat in enumerate(raw_weights):
+        n_src = DEFAULT_LAYERS[l_idx]["nodes"]
+        n_dst = DEFAULT_LAYERS[l_idx + 1]["nodes"]
+        scale = float(w_mat.abs().max().clamp(min=1e-6))
+        mat = []
         for i in range(n_src):
-            row: list[float] = []
-            c_idx = int(i * flat.shape[1] / max(n_src, 1))
-            for j in range(n_dst):
-                r_idx = int(j * flat.shape[0] / max(n_dst, 1))
-                row.append(round(float(flat[r_idx, c_idx] / scale), 4))
-            mat.append(row)
+            ci = int(i * w_mat.shape[1] / max(n_src, 1))
+            mat.append([round(float(w_mat[int(j * w_mat.shape[0] / max(n_dst, 1)), ci] / scale), 4) for j in range(n_dst)])
         mats.append(mat)
-    return mats
+
+    probes = []
+    with torch.no_grad():
+        for label, y_val, psi_val in scenarios_spec:
+            st = CarState(x=50.0, y=y_val, psi=psi_val, v=18.0, steer=0.0, gear=1, rpm=5000.0, skid=False, rolled=False)
+            patch = ego_patch(track, st)
+            x0 = torch.tensor(patch, dtype=torch.float32).unsqueeze(0).unsqueeze(0)
+            in_acts = [round(float(x0[0, 0, :, int(k * 64 / 8)].mean()), 3) for k in range(8)]
+
+            c1 = F.relu(model.conv1(x0))
+            a1 = [round(float(v), 3) for v in c1[0].mean(dim=(1, 2)).tolist()]
+            p1 = F.max_pool2d(c1, 2)
+
+            c2 = F.relu(model.conv2(p1))
+            a2 = [round(float(v), 3) for v in c2[0].mean(dim=(1, 2)).tolist()]
+            p2 = F.max_pool2d(c2, 2)
+
+            c3 = F.relu(model.conv3(p2))
+            p3 = F.max_pool2d(c3, 2).view(1, -1)
+
+            f1 = F.relu(model.fc1(p3))
+            a3 = [round(float(v), 3) for v in f1[0].tolist()]
+            f2 = F.relu(model.fc2(f1))
+            a4 = [round(float(v), 3) for v in f2[0].tolist()]
+            out = model.fc3(f2)
+            a5 = [round(float(v), 3) for v in out[0].tolist()]
+
+            # Count active parameters (conv/linear weights whose output neuron/channel fired > 0)
+            active_params = (
+                int((c1[0].sum(dim=(1, 2)) > 0).sum().item()) * (model.conv1.weight.numel() // 8)
+                + int((c2[0].sum(dim=(1, 2)) > 0).sum().item()) * (model.conv2.weight.numel() // 16)
+                + int((c3[0].sum(dim=(1, 2)) > 0).sum().item()) * (model.conv3.weight.numel() // 32)
+                + int((f1[0] > 0).sum().item()) * (model.fc1.weight.numel() // 16)
+                + int((f2[0] > 0).sum().item()) * (model.fc2.weight.numel() // 8)
+                + model.fc3.weight.numel()
+            )
+            probes.append({
+                "label": label,
+                "pred_ey": a5[0],
+                "pred_epsi": a5[1],
+                "active_params": active_params,
+                "total_params": total_params,
+                "acts": [in_acts, a1, a2, a3, a4, a5],
+            })
+
+    return {"total_params": total_params, "weights": mats, "probes": probes}
 
 
 def load_csv_series(path: Path) -> tuple[list[str], list[dict[str, float]]]:
@@ -165,41 +234,55 @@ def _svg_chart(title: str, xs: list[float], ys: list[float], color: str = "#38bd
     )
 
 
-def _nn_canvas_block(snapshots: list[dict], real_weights: list[list[list[float]]] | None = None) -> str:
-    """Return HTML + JS for an animated multi-layer neural network node/edge canvas."""
+def _nn_canvas_block(snapshots: list[dict], probe_data: dict | None = None) -> str:
+    """Return HTML + JS for a live PyTorch-driven neural network canvas (zero fake pulse loops)."""
     layers_json = json.dumps(DEFAULT_LAYERS)
     snaps_json = json.dumps(snapshots)
-    weights_json = json.dumps(real_weights)
-    src_tag = "REAL WEIGHTS (models/detector.pt)" if real_weights else "SIMULATED WEIGHTS (no checkpoint yet)"
+    weights_json = json.dumps(probe_data["weights"] if probe_data else None)
+    probes_json = json.dumps(probe_data["probes"] if probe_data else [])
+    src_tag = (
+        f"LIVE PYTORCH INFERENCE (models/detector.pt · {probe_data['total_params']:,} params)"
+        if probe_data
+        else "SIMULATED WEIGHTS (no checkpoint yet)"
+    )
+    opts = "".join(
+        f"<option value='{idx}'>{html.escape(p['label'])}</option>"
+        for idx, p in enumerate(probe_data["probes"])
+    ) if probe_data else "<option value='0'>No live model</option>"
     return f"""
 <div class='nn-panel'>
   <div class='nn-head'>
     <div>
-      <h2>Live Neural Network Activity — {src_tag}</h2>
+      <h2>Live Neural Network &amp; Active Params — {src_tag}</h2>
       <div class='meta' id='nn-status'>Loading network...</div>
     </div>
     <div class='controls'>
       <button id='btn-play'>Pause</button>
-      <label>Training Step: <input id='step-slider' type='range' min='0' max='{max(0, len(snapshots)-1)}' value='0'></label>
+      <label>Input Scene: <select id='scene-select'>{opts}</select></label>
+      <label>Epoch: <input id='step-slider' type='range' min='0' max='{max(0, len(snapshots)-1)}' value='{max(0, len(snapshots)-1)}'></label>
     </div>
   </div>
-  <canvas id='nn-canvas' width='1120' height='460'></canvas>
+  <canvas id='nn-canvas' width='1120' height='440'></canvas>
   <div class='legend'>
-    <span><i style='background:#38bdf8'></i> Positive weight (+w)</span>
+    <span><i style='background:#38bdf8'></i> Active neuron / +w</span>
     <span><i style='background:#f43f5e'></i> Negative weight (-w)</span>
-    <span><i style='background:#fde047'></i> Live forward/backprop pulse</span>
+    <span><i style='background:#475569'></i> Inactive (ReLU = 0)</span>
   </div>
 </div>
 <script>
 const LAYERS = {layers_json};
 const SNAPS = {snaps_json};
 const REAL_W = {weights_json};
+const PROBES = {probes_json};
 const canvas = document.getElementById('nn-canvas');
 const ctx = canvas.getContext('2d');
 const slider = document.getElementById('step-slider');
-const statusEl = document.getElementById('nn-status');
+const sceneSel = document.getElementById('scene-select');
 const playBtn = document.getElementById('btn-play');
-let playing = true, tick = 0, snapIdx = 0;
+const statusEl = document.getElementById('nn-status');
+let snapIdx = Number(slider.value) || 0;
+let probeIdx = 0;
+let playing = true;
 
 function seeded(i, j, s) {{
   const x = Math.sin(i * 12.9898 + j * 78.233 + s * 3.17) * 43758.5453;
@@ -207,72 +290,78 @@ function seeded(i, j, s) {{
 }}
 
 const positions = LAYERS.map((layer, li) => {{
-  const x = 95 + li * ((canvas.width - 190) / (LAYERS.length - 1));
+  const x = 90 + li * ((canvas.width - 180) / (LAYERS.length - 1));
   const gap = Math.min(24, (canvas.height - 90) / Math.max(layer.nodes, 1));
   const startY = canvas.height / 2 - ((layer.nodes - 1) * gap) / 2;
   return Array.from({{length: layer.nodes}}, (_, ni) => ({{x, y: startY + ni * gap}}));
 }});
 
 playBtn.onclick = () => {{ playing = !playing; playBtn.textContent = playing ? 'Pause' : 'Play'; }};
-slider.oninput = (e) => {{ snapIdx = Number(e.target.value); }};
+slider.oninput = (e) => {{ snapIdx = Number(e.target.value); draw(); }};
+sceneSel.onchange = (e) => {{ probeIdx = Number(e.target.value); draw(); }};
+setInterval(() => {{
+  if (playing && PROBES.length > 1) {{
+    probeIdx = (probeIdx + 1) % PROBES.length;
+    sceneSel.value = String(probeIdx);
+    draw();
+  }}
+}}, 1400);
 
 function draw() {{
   ctx.fillStyle = '#020617';
   ctx.fillRect(0, 0, canvas.width, canvas.height);
-  if (playing && tick % 90 === 0 && SNAPS.length > 1) {{
-    snapIdx = (snapIdx + 1) % SNAPS.length;
-    slider.value = String(snapIdx);
-  }}
   const snap = SNAPS[snapIdx] || SNAPS[0];
-  statusEl.textContent = snap.info || `${{snap.label}} · loss=${{Number(snap.loss).toFixed(4)}}`;
+  const probe = PROBES[probeIdx] || null;
 
-  // Draw weighted edges + traveling signal pulses
+  if (probe) {{
+    const pct = ((probe.active_params / probe.total_params) * 100).toFixed(1);
+    statusEl.textContent = `${{snap.info}} | Active Params: ${{probe.active_params.toLocaleString()}} / ${{probe.total_params.toLocaleString()}} (${{pct}}%) | Pred: e_y=${{probe.pred_ey.toFixed(3)}}m, e_psi=${{probe.pred_epsi.toFixed(3)}}`;
+  }} else {{
+    statusEl.textContent = snap.info || `${{snap.label}} · loss=${{Number(snap.loss).toFixed(4)}}`;
+  }}
+
+  // Draw real weighted edges scaled by real source neuron activation
   for (let l = 0; l < positions.length - 1; l++) {{
     const src = positions[l], dst = positions[l + 1];
+    const srcActs = probe ? probe.acts[l] : null;
+    const maxAct = srcActs ? Math.max(0.001, ...srcActs.map(Math.abs)) : 1.0;
     for (let i = 0; i < src.length; i++) {{
+      const actNorm = srcActs ? Math.min(1.0, Math.abs(srcActs[i]) / maxAct) : 0.6;
       for (let j = 0; j < dst.length; j++) {{
         const w = (REAL_W && REAL_W[l] && REAL_W[l][i]) ? REAL_W[l][i][j] : seeded(i + l * 31, j + l * 17, snapIdx * 0.25 + 1);
         const mag = Math.abs(w);
         if (mag < 0.08) continue;
-        ctx.strokeStyle = w >= 0 ? `rgba(56,189,248,${{0.15 + mag * 0.65}})` : `rgba(244,63,94,${{0.12 + mag * 0.55}})`;
-        ctx.lineWidth = 0.6 + mag * 2.2;
+        const alpha = 0.08 + mag * (0.15 + 0.70 * actNorm);
+        ctx.strokeStyle = w >= 0 ? `rgba(56,189,248,${{alpha.toFixed(2)}})` : `rgba(244,63,94,${{alpha.toFixed(2)}})`;
+        ctx.lineWidth = 0.5 + mag * (0.8 + 1.8 * actNorm);
         ctx.beginPath();
         ctx.moveTo(src[i].x, src[i].y);
         ctx.lineTo(dst[j].x, dst[j].y);
         ctx.stroke();
-
-        if (((i + j + l) % 3) === 0 && mag >= 0.2) {{
-          const p = ((tick * 0.022 + (i * 0.13 + j * 0.07 + l * 0.25)) % 1);
-          const px = src[i].x + (dst[j].x - src[i].x) * p;
-          const py = src[i].y + (dst[j].y - src[i].y) * p;
-          ctx.fillStyle = 'rgba(253,224,71,0.85)';
-          ctx.beginPath();
-          ctx.arc(px, py, 2.0, 0, Math.PI * 2);
-          ctx.fill();
-        }}
       }}
     }}
   }}
 
-  // Draw neurons + layer labels
+  // Draw real neuron activations
   positions.forEach((nodes, l) => {{
     ctx.fillStyle = '#94a3b8';
     ctx.font = '12px system-ui, sans-serif';
     ctx.textAlign = 'center';
     ctx.fillText(LAYERS[l].name, nodes[0].x, 26);
+    const layerActs = probe ? probe.acts[l] : null;
+    const maxA = layerActs ? Math.max(0.001, ...layerActs.map(Math.abs)) : 1.0;
     nodes.forEach((pt, i) => {{
-      const act = 0.5 + 0.5 * Math.sin(tick * 0.07 + i * 0.8 + l * 1.3 + snapIdx);
-      ctx.fillStyle = `rgba(56,189,248,${{0.35 + act * 0.65}})`;
+      const val = layerActs ? layerActs[i] : 0.5;
+      const norm = layerActs ? Math.min(1.0, Math.abs(val) / maxA) : 0.5;
+      ctx.fillStyle = norm > 0.02 ? `rgba(56,189,248,${{(0.25 + norm * 0.75).toFixed(2)}})` : '#334155';
       ctx.beginPath();
-      ctx.arc(pt.x, pt.y, 5.5 + act * 2.5, 0, Math.PI * 2);
+      ctx.arc(pt.x, pt.y, 5.0 + norm * 4.0, 0, Math.PI * 2);
       ctx.fill();
-      ctx.strokeStyle = '#e2e8f0';
+      ctx.strokeStyle = norm > 0.02 ? '#e2e8f0' : '#475569';
       ctx.lineWidth = 1;
       ctx.stroke();
     }});
   }});
-  tick++;
-  requestAnimationFrame(draw);
 }}
 draw();
 </script>
@@ -311,8 +400,8 @@ def build_dashboard(log_dir: Path, out_html: Path) -> dict[str, int]:
     """Scan CSV/JSONL logs under `log_dir`, print summary, and write `out_html`."""
     csv_files = sorted(log_dir.rglob("*.csv"))
     snapshots = load_nn_snapshots(log_dir)
-    real_weights = load_real_weight_matrices(Path(__file__).resolve().parent.parent, DEFAULT_LAYERS)
-    sections: list[str] = [_project_status_html(log_dir), _nn_canvas_block(snapshots, real_weights)]
+    probe_data = load_real_inference_probe(Path(__file__).resolve().parent.parent)
+    sections: list[str] = [_project_status_html(log_dir), _nn_canvas_block(snapshots, probe_data)]
     total_charts = 0
     palette = ["#38bdf8", "#4ade80", "#f43f5e", "#c084fc", "#fb923c"]
 

@@ -84,6 +84,118 @@ def step_gui_logic(
     return next_state, False, False
 
 
+def _load_cnn_runtime():
+    """Load trained RoadDetector (models/detector.pt) for live per-frame inference in car-demo."""
+    try:
+        from pathlib import Path
+        import torch
+        import torch.nn.functional as F
+        from ai.detector import RoadDetector
+        from sim.sensors import ego_patch
+        from sim.track import Track
+        pt = Path("models/detector.pt")
+        if not pt.is_file():
+            return None
+        model = RoadDetector()
+        model.load_state_dict(torch.load(pt, map_location="cpu", weights_only=True))
+        model.eval()
+        total_params = sum(p.numel() for p in model.parameters())
+        return {"model": model, "track": Track(), "ego_patch": ego_patch, "torch": torch, "F": F, "total": total_params}
+    except Exception:
+        return None
+
+
+def _run_cnn_frame(cnn_rt, state: CarState) -> dict | None:
+    """Run one real forward pass on state and return layer activations + active param count."""
+    if not cnn_rt:
+        return None
+    torch, F, m = cnn_rt["torch"], cnn_rt["F"], cnn_rt["model"]
+    with torch.no_grad():
+        patch = cnn_rt["ego_patch"](cnn_rt["track"], state)
+        x0 = torch.tensor(patch, dtype=torch.float32).unsqueeze(0).unsqueeze(0)
+        c1 = F.relu(m.conv1(x0))
+        c2 = F.relu(m.conv2(F.max_pool2d(c1, 2)))
+        c3 = F.relu(m.conv3(F.max_pool2d(c2, 2)))
+        p3 = F.max_pool2d(c3, 2).view(1, -1)
+        f1 = F.relu(m.fc1(p3))
+        f2 = F.relu(m.fc2(f1))
+        out = m.fc3(f2)
+        active = (
+            int((c1[0].sum(dim=(1, 2)) > 0).sum().item()) * (m.conv1.weight.numel() // 8)
+            + int((c2[0].sum(dim=(1, 2)) > 0).sum().item()) * (m.conv2.weight.numel() // 16)
+            + int((c3[0].sum(dim=(1, 2)) > 0).sum().item()) * (m.conv3.weight.numel() // 32)
+            + int((f1[0] > 0).sum().item()) * (m.fc1.weight.numel() // 16)
+            + int((f2[0] > 0).sum().item()) * (m.fc2.weight.numel() // 8)
+            + m.fc3.weight.numel()
+        )
+        return {
+            "in": [float(x0[0, 0, :, k * 16].mean()) for k in range(4)],
+            "c1": [float(v) for v in c1[0].mean(dim=(1, 2))[:4]],
+            "fc": [float(v) for v in f2[0][:4]],
+            "out": [float(out[0, 0]), float(out[0, 1])],
+            "active": active,
+            "total": cnn_rt["total"],
+        }
+
+
+def _draw_decision_graph(
+    pygame, screen, small_font, x0: int, y0: int, state: CarState, auto_steer: float,
+    manual_steer: float | None, rays: list[tuple[float, float, float]], cfg: CarConfig,
+    cnn_out: dict | None = None,
+) -> None:
+    """Draw a live Neural Decision Graph + CNN Active Params inside car-demo."""
+    pw, ph = 342, 198
+    panel = pygame.Surface((pw, ph), pygame.SRCALPHA)
+    panel.fill((15, 23, 42, 228))
+    screen.blit(panel, (x0, y0))
+    pygame.draw.rect(screen, (51, 65, 85), (x0, y0, pw, ph), 1, border_radius=8)
+
+    if cnn_out:
+        hdr = f"Live CNN (Active {cnn_out['active']:,}/{cnn_out['total']:,}) -> AutoSteer"
+        sub = f"CNN Pred: e_y={cnn_out['out'][0]:+.2f}m  e_psi={cnn_out['out'][1]:+.2f}rad"
+    else:
+        hdr = "Live Decision Graph (Inputs -> AutoSteer)"
+        sub = f"State: e_y={state.y - LEFT_LANE_Y:+.2f}m  e_psi={math.degrees(state.psi):+.1f}deg"
+    screen.blit(small_font.render(hdr, True, (226, 232, 240)), (x0 + 10, y0 + 6))
+    screen.blit(small_font.render(sub, True, (56, 189, 248)), (x0 + 10, y0 + 23))
+
+    e_y_norm = max(-1.0, min(1.0, (state.y - LEFT_LANE_Y) / 1.5))
+    psi_norm = max(-1.0, min(1.0, state.psi / 0.25))
+    min_ray = min(d for _, _, d in rays) if rays else MAX_RAY_M
+    edge_risk = max(0.0, min(1.0, (12.0 - min_ray) / 12.0))
+    steer_norm = max(-1.0, min(1.0, auto_steer / cfg.max_steer))
+    spd_norm = max(0.0, min(1.0, state.v / 20.0))
+
+    if cnn_out:
+        c1_max = max(0.01, max(abs(x) for x in cnn_out["c1"]))
+        fc_max = max(0.01, max(abs(x) for x in cnn_out["fc"]))
+        in_vals = [("P0", cnn_out["in"][0]), ("P1", cnn_out["in"][1]), ("e_y", e_y_norm), ("Edge", edge_risk)]
+        hid_vals = [(f"C{i}", cnn_out["c1"][i] / c1_max) for i in range(2)] + [(f"F{i}", cnn_out["fc"][i] / fc_max) for i in range(2)]
+    else:
+        in_vals = [("e_y", e_y_norm), ("e_psi", psi_norm), ("Edge", edge_risk), ("Speed", spd_norm)]
+        hid_vals = [("Lane", abs(e_y_norm)), ("Head", abs(psi_norm)), ("Safe", edge_risk), ("Vel", spd_norm)]
+    out_vals = [("AutoL", max(0.0, steer_norm)), ("AutoR", max(0.0, -steer_norm)), ("Gas", max(0.15, 1.0 - spd_norm * 0.4))]
+
+    cols = [
+        [(x0 + 48, y0 + 56 + i * 34, lbl, v) for i, (lbl, v) in enumerate(in_vals)],
+        [(x0 + 165, y0 + 56 + i * 34, lbl, v) for i, (lbl, v) in enumerate(hid_vals)],
+        [(x0 + 280, y0 + 70 + i * 40, lbl, v) for i, (lbl, v) in enumerate(out_vals)],
+    ]
+    for l_idx in range(2):
+        for nx, ny, _, sv in cols[l_idx]:
+            for dx, dy, _, dv in cols[l_idx + 1]:
+                strength = min(1.0, (abs(sv) + abs(dv)) * 0.5)
+                col = (244, 63, 94) if sv < -0.08 else (56, 189, 248)
+                pygame.draw.line(screen, col, (nx, ny), (dx, dy), 1 + int(strength * 2.5))
+    for layer in cols:
+        for nx, ny, lbl, v in layer:
+            act = min(1.0, abs(v))
+            col = (250, 204, 21) if manual_steer is not None and lbl.startswith("Auto") else (34, 197, 94) if act > 0.12 else (71, 85, 105)
+            pygame.draw.circle(screen, col, (nx, ny), 6 + int(act * 4))
+            pygame.draw.circle(screen, (226, 232, 240), (nx, ny), 6 + int(act * 4), 1)
+            screen.blit(small_font.render(lbl, True, (203, 213, 225)), (nx - 36 if nx < x0 + 100 else nx + 12, ny - 7))
+
+
 def _draw_car(pygame, screen, cx: int, cy: int, state: CarState, px_per_m: float, manual: bool, autorun: bool) -> None:
     """Draw a detailed top-down car with turning front wheels, glass, headlights, and taillights."""
     surf_w, surf_h = int(7.5 * px_per_m), int(4.5 * px_per_m)
@@ -146,6 +258,7 @@ def run_demo(*, headless: bool = False, steps: int = 0) -> None:
     selected_phase, dropdown_open = 0, False
 
     cfg = CarConfig()
+    cnn_rt = _load_cnn_runtime()
     state = init_car(x=0.0, y=LEFT_LANE_Y, psi=0.0)
     autorun, running, finished = headless, True, False
     step_idx, resets, offroad_ticks = 0, 0, 0
@@ -247,7 +360,8 @@ def run_demo(*, headless: bool = False, steps: int = 0) -> None:
 
             # Always compute autosteer + draw reference node lines & road-edge sensor rays
             auto_steer = compute_lane_keep_steer(state, cfg)
-            for hx, hy, dist_m in cast_road_rays(state):
+            rays = cast_road_rays(state)
+            for hx, hy, dist_m in rays:
                 h_px = (int(cx + (hx - state.x) * px_per_m), int(cy - (hy - state.y) * px_per_m))
                 ray_col = (239, 68, 68) if dist_m < 8.0 else (56, 189, 248)
                 pygame.draw.line(screen, ray_col, (cx, cy), h_px, 1)
@@ -268,7 +382,9 @@ def run_demo(*, headless: bool = False, steps: int = 0) -> None:
             pygame.draw.line(screen, (74, 222, 128), (cx, cy), ai_px, 3)
             pygame.draw.circle(screen, (74, 222, 128), ai_px, 4)
 
+            cnn_out = _run_cnn_frame(cnn_rt, state)
             _draw_car(pygame, screen, cx, cy, state, px_per_m, manual_steer is not None, autorun)
+            _draw_decision_graph(pygame, screen, small_font, w - 356, h - 246, state, auto_steer, manual_steer, rays, cfg, cnn_out)
 
             # Translucent top HUD card with live autosteer vs manual decision
             hud_w = w - 442
